@@ -75,6 +75,8 @@ final class AudioRouter {
         String summary = "setPreferredDevicesForStrategy -> " + code
                 + " (" + describeDevices(targets) + ")";
         Log.i(TAG, summary);
+        if (code != 0) return "ERROR: " + summary;
+        if (result instanceof Boolean && !((Boolean) result)) return "ERROR: " + summary;
         return summary;
     }
 
