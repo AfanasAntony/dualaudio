@@ -13,8 +13,21 @@ public class AudioRoutingUserService extends IAudioRoutingService.Stub {
     private static final String TAG = "DualAudioUserService";
     private static final long WATCH_INTERVAL_MS = 3000L;
 
-    private final AudioRouter router;
-    private final BluetoothConnector bluetooth;
+    private AudioRouter router;
+    private BluetoothConnector bluetooth;
+    private final Context context;
+
+    // Do not touch Android audio or Bluetooth APIs until after Binder is up.
+    private synchronized AudioRouter router() throws Exception {
+        if (router == null) router = new AudioRouter();
+        return router;
+    }
+
+    private synchronized BluetoothConnector bluetooth() {
+        if (context == null) return null;
+        if (bluetooth == null) bluetooth = new BluetoothConnector(context);
+        return bluetooth;
+    }
     private volatile String[] addresses;
     private volatile boolean enabled;
     private Thread watcher;
@@ -26,12 +39,7 @@ public class AudioRoutingUserService extends IAudioRoutingService.Stub {
 
     /** Shizuku v13 and newer try this constructor first. */
     public AudioRoutingUserService(Context context) {
-        try {
-            router = new AudioRouter();
-        } catch (Throwable t) {
-            throw new IllegalStateException("could not access AudioService: " + rootMessage(t), t);
-        }
-        bluetooth = context != null ? new BluetoothConnector(context) : null;
+        this.context = context;
     }
 
     @Override
@@ -39,14 +47,17 @@ public class AudioRoutingUserService extends IAudioRoutingService.Stub {
         if (requested == null || requested.length < 2) {
             return "ERROR: two device addresses are required";
         }
-        addresses = requested.clone();
-        enabled = true;
+        enabled = false;
+        interruptWatcher();
         String result;
         try {
-            result = router.apply(addresses);
+            result = router().apply(requested);
         } catch (Throwable t) {
-            result = "ERROR: " + rootMessage(t);
+            return "ERROR: AudioRouter.apply: " + rootMessage(t);
         }
+        if (result.startsWith("ERROR:")) return result;
+        addresses = requested.clone();
+        enabled = true;
         startWatcher();
         return result;
     }
@@ -56,7 +67,7 @@ public class AudioRoutingUserService extends IAudioRoutingService.Stub {
         enabled = false;
         interruptWatcher();
         try {
-            return router.clear();
+            return router().clear();
         } catch (Throwable t) {
             return "ERROR: " + rootMessage(t);
         }
@@ -65,7 +76,7 @@ public class AudioRoutingUserService extends IAudioRoutingService.Stub {
     @Override
     public String status() {
         try {
-            return router.status()
+            return router().status()
                     + "\nauto-reapply: " + (enabled ? "on" : "off")
                     + "\nwatch addresses: " + describeAddresses(addresses);
         } catch (Throwable t) {
@@ -77,7 +88,7 @@ public class AudioRoutingUserService extends IAudioRoutingService.Stub {
     public boolean isApplied(String[] requested) {
         if (requested == null) return false;
         try {
-            return router.isApplied(requested);
+            return router().isApplied(requested);
         } catch (Throwable t) {
             return false;
         }
@@ -85,9 +96,10 @@ public class AudioRoutingUserService extends IAudioRoutingService.Stub {
 
     @Override
     public String connectDevice(String address) {
-        if (bluetooth == null) return "ERROR: no Bluetooth context in user service";
         try {
-            return "OK: " + bluetooth.connect(address);
+            BluetoothConnector connector = bluetooth();
+            if (connector == null) return "ERROR: no Bluetooth context in user service";
+            return "OK: " + connector.connect(address);
         } catch (Throwable t) {
             return "ERROR: " + rootMessage(t);
         }
@@ -95,9 +107,10 @@ public class AudioRoutingUserService extends IAudioRoutingService.Stub {
 
     @Override
     public String disconnectDevice(String address) {
-        if (bluetooth == null) return "ERROR: no Bluetooth context in user service";
         try {
-            return "OK: " + bluetooth.disconnect(address);
+            BluetoothConnector connector = bluetooth();
+            if (connector == null) return "ERROR: no Bluetooth context in user service";
+            return "OK: " + connector.disconnect(address);
         } catch (Throwable t) {
             return "ERROR: " + rootMessage(t);
         }
@@ -108,7 +121,7 @@ public class AudioRoutingUserService extends IAudioRoutingService.Stub {
         enabled = false;
         interruptWatcher();
         try {
-            router.clear();
+            if (router != null && addresses != null) router.clear();
         } catch (Throwable ignored) {
         }
         System.exit(0);
@@ -122,9 +135,9 @@ public class AudioRoutingUserService extends IAudioRoutingService.Stub {
                 try {
                     String[] current = addresses;
                     if (current != null && current.length >= 2
-                            && router.bothConnected(current)
-                            && !router.isApplied(current)) {
-                        Log.i(TAG, "reapplying routing -> " + router.apply(current));
+                            && router().bothConnected(current)
+                            && !router().isApplied(current)) {
+                        Log.i(TAG, "reapplying routing -> " + router().apply(current));
                     }
                     Thread.sleep(WATCH_INTERVAL_MS);
                 } catch (InterruptedException e) {
