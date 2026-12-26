@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import com.cococopi.dualaudio.BuildConfig
 import rikka.shizuku.Shizuku
@@ -26,8 +27,9 @@ object ShizukuManager {
     private const val TAG = "DualAudioShizuku"
     private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
     private const val REQUEST_CODE = 4221
-    private const val RETRY_COUNT = 10
+    private const val RETRY_COUNT = 40
     private const val RETRY_DELAY_MS = 450L
+    private const val BIND_TIMEOUT_MS = 15_000L
 
     enum class State {
         NOT_INSTALLED,
@@ -53,6 +55,12 @@ object ShizukuManager {
 
     @Volatile
     private var binding = false
+
+    @Volatile
+    private var bindStartedAt = 0L
+
+    @Volatile
+    private var bindError = "not attempted"
 
     @Volatile
     var state: State = State.NOT_INSTALLED
@@ -113,6 +121,7 @@ object ShizukuManager {
                 bindIfNeeded()
             } else {
                 boundService = null
+                binding = false
             }
             if (changed) notifyListeners()
         }
@@ -145,12 +154,18 @@ object ShizukuManager {
     ) {
         val service = boundService
         if (service == null) {
-            refresh()
+            if (attempt == 0) refresh()
             if (attempt >= RETRY_COUNT) {
+                val detail = bindError
+                synchronized(this) {
+                    if (boundService == null) binding = false
+                }
                 callback(
                     Result.failure(
                         IllegalStateException(
-                            "The Shizuku helper did not start. Open Shizuku, make sure it is running, then try again.",
+                            "The Shizuku helper did not start after $RETRY_COUNT attempts. " +
+                                "Binding status: $detail. Check Shizuku and retry; " +
+                                "if this persists, collect the service startup log.",
                         ),
                     ),
                 )
@@ -172,7 +187,7 @@ object ShizukuManager {
         val service = boundService
         if (service == null) {
             refresh()
-            callback(Result.failure(IllegalStateException("The Shizuku helper is not connected.")))
+            callback(Result.failure(IllegalStateException("The Shizuku helper is not connected. Binding status: $bindError")))
             return
         }
         callServiceAsync({ service.clear() }) { result ->
@@ -185,7 +200,7 @@ object ShizukuManager {
         val service = boundService
         if (service == null) {
             refresh()
-            callback(Result.failure(IllegalStateException("The Shizuku helper is not connected.")))
+            callback(Result.failure(IllegalStateException("The Shizuku helper is not connected. Binding status: $bindError")))
             return
         }
         callServiceAsync({ service.connectDevice(address) }) { callback(it) }
@@ -195,7 +210,7 @@ object ShizukuManager {
         val service = boundService
         if (service == null) {
             refresh()
-            callback(Result.failure(IllegalStateException("The Shizuku helper is not connected.")))
+            callback(Result.failure(IllegalStateException("The Shizuku helper is not connected. Binding status: $bindError")))
             return
         }
         callServiceAsync({ service.disconnectDevice(address) }) { callback(it) }
@@ -205,7 +220,7 @@ object ShizukuManager {
         val service = boundService
         if (service == null) {
             refresh()
-            callback(Result.failure(IllegalStateException("The Shizuku helper is not connected.")))
+            callback(Result.failure(IllegalStateException("The Shizuku helper is not connected. Binding status: $bindError")))
             return
         }
         callServiceAsync({ service.status() }) { result ->
@@ -253,12 +268,18 @@ object ShizukuManager {
 
     @Synchronized
     private fun bindIfNeeded() {
-        if (boundService != null || binding) return
+        if (boundService?.asBinder()?.pingBinder() == true) return
+        boundService = null
+        if (binding && SystemClock.elapsedRealtime() - bindStartedAt < BIND_TIMEOUT_MS) return
+        // A remote service that never calls back must not lock out subsequent attempts.
         binding = true
+        bindStartedAt = SystemClock.elapsedRealtime()
+        bindError = "bind requested; waiting for ServiceConnection"
         try {
             Shizuku.bindUserService(userServiceArgs, connection)
         } catch (t: Throwable) {
             binding = false
+            bindError = "${t.javaClass.simpleName}: ${t.message ?: "(no message)"}"
             Log.w(TAG, "could not bind user service", t)
         }
     }
@@ -300,14 +321,30 @@ object ShizukuManager {
             } else {
                 null
             }
+            bindError = if (boundService != null) "bound" else "callback returned a dead or null binder"
             notifyListeners()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             binding = false
             boundService = null
+            bindError = "service disconnected"
             notifyListeners()
             refresh()
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            binding = false
+            boundService = null
+            bindError = "null binding"
+            notifyListeners()
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            binding = false
+            boundService = null
+            bindError = "binding died"
+            notifyListeners()
         }
     }
 
